@@ -10,6 +10,13 @@ import type { AvatarName, LeaderboardPayload, MatchHistoryEntry } from '@/types'
 
 type Tab = 'profile' | 'leaderboard' | 'history';
 
+/** Today's Daily Quiz board (see server/daily.js leaderboard()). */
+interface DailyBoard {
+  entries: Array<{ rank: number; name: string; avatar: string; score: number; ms: number; me: boolean }>;
+  total: number;
+  myRank: number | null;
+}
+
 /**
  * Profile, leaderboard and match history in one dialog (PBI 14).
  *
@@ -27,6 +34,7 @@ export function ProfilePanel() {
   const [open, setOpen] = useState(false);
   const [tab, setTab] = useState<Tab>('profile');
   const [board, setBoard] = useState<LeaderboardPayload | null>(null);
+  const [dailyBoard, setDailyBoard] = useState<DailyBoard | null>(null);
   const [history, setHistory] = useState<MatchHistoryEntry[] | null>(null);
   const [draftName, setDraftName] = useState('');
 
@@ -37,11 +45,14 @@ export function ProfilePanel() {
   useEffect(() => {
     const socket = getSocket();
     const onBoard = (payload: LeaderboardPayload) => setBoard(payload);
+    const onDailyBoard = (payload: DailyBoard) => setDailyBoard(payload);
     const onHistory = (payload: { matches: MatchHistoryEntry[] }) => setHistory(payload.matches);
     socket.on('leaderboard:data', onBoard);
+    socket.on('daily:board:data', onDailyBoard);
     socket.on('profile:history:data', onHistory);
     return () => {
       socket.off('leaderboard:data', onBoard);
+      socket.off('daily:board:data', onDailyBoard);
       socket.off('profile:history:data', onHistory);
     };
   }, []);
@@ -53,7 +64,11 @@ export function ProfilePanel() {
       if (!socket.connected) socket.connect();
       if (next === 'leaderboard') {
         setBoard(null);
+        setDailyBoard(null);
         socket.emit('leaderboard:get', {});
+        // The Daily Quiz is the solo game most people play; without its board
+        // here, a player who just finished it finds the "Leaderboard" empty.
+        socket.emit('daily:board', { profileId: profile?.id });
       }
       if (next === 'history' && profile?.id) {
         setHistory(null);
@@ -202,10 +217,43 @@ export function ProfilePanel() {
 
             {tab === 'leaderboard' && (
               <div>
+                <p className="text-xs font-semibold uppercase tracking-wide text-quizzy-muted mb-2">
+                  {t.dailyTitle}
+                  {dailyBoard?.myRank ? ` · ${t.dailyYourRank}: ${dailyBoard.myRank}/${dailyBoard.total}` : ''}
+                </p>
+                {dailyBoard === null ? (
+                  <Loader2 className="animate-spin text-quizzy-muted mx-auto my-4" size={20} />
+                ) : dailyBoard.entries.length === 0 ? (
+                  <p className="text-sm text-quizzy-muted text-center py-4">{t.dailyBoardEmpty}</p>
+                ) : (
+                  <ul id="daily-board-list" className="flex flex-col gap-1.5">
+                    {dailyBoard.entries.slice(0, 10).map((e) => (
+                      <li
+                        key={`d-${e.rank}-${e.name}`}
+                        data-rank={e.rank}
+                        data-me={e.me || undefined}
+                        className={`flex items-center gap-3 px-3 py-2 rounded-xl border ${
+                          e.me ? 'bg-blue-pale border-blue-soft' : 'bg-quizzy-bg border-quizzy-border'
+                        }`}
+                      >
+                        <span className="w-6 text-xs font-bold text-quizzy-muted tabular-nums">{e.rank}</span>
+                        <span className="text-lg leading-none" aria-hidden="true">{avatarGlyph(e.avatar)}</span>
+                        <span className="flex-1 text-sm font-semibold text-quizzy-text truncate">{e.name}</span>
+                        <span className="text-xs text-quizzy-muted tabular-nums">
+                          {e.score}/10 · {Math.round(e.ms / 1000)} {t.dailySeconds}
+                        </span>
+                      </li>
+                    ))}
+                  </ul>
+                )}
+
+                <p className="text-xs font-semibold uppercase tracking-wide text-quizzy-muted mt-5 mb-2">
+                  {t.leaderboardMatches}
+                </p>
                 {board === null ? (
                   <Loader2 className="animate-spin text-quizzy-muted mx-auto my-8" size={22} />
                 ) : board.entries.length === 0 ? (
-                  <p className="text-sm text-quizzy-muted text-center py-8">
+                  <p className="text-sm text-quizzy-muted text-center py-4">
                     {t.leaderboardEmpty}
                   </p>
                 ) : (
