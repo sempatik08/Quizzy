@@ -61,6 +61,8 @@ const pickHandles = new Map();
 const revealHandles = new Map();
 /** roomCode -> the ghost's pending answer for the open question (PBI 35). */
 const ghostHandles = new Map();
+/** The virtual opponent's answer still to come this round: { questionNumber, opponentId, option, delay }. */
+const virtualPlans = new Map();
 
 function isFfa(room) {
   return room?.mode === 'ffa';
@@ -182,6 +184,7 @@ function clearHandles(code) {
   clearTimeout(pickHandles.get(code));
   clearTimeout(revealHandles.get(code));
   clearTimeout(ghostHandles.get(code));
+  virtualPlans.delete(code);
   pickHandles.delete(code);
   revealHandles.delete(code);
   ghostHandles.delete(code);
@@ -437,6 +440,7 @@ function startRound(room, io) {
 function scheduleVirtualAnswer(room, io, scripted) {
   clearTimeout(ghostHandles.get(room.code));
   ghostHandles.delete(room.code);
+  virtualPlans.delete(room.code);
   const aq = room.activeQuestion;
   if (!aq) return;
 
@@ -457,8 +461,10 @@ function scheduleVirtualAnswer(room, io, scripted) {
 
   const delay = Math.max(0, Math.min(plan.elapsedMs ?? 0, aq.duration * 1000 - 50));
   const questionNumber = room.ffa.questionNumber;
+  virtualPlans.set(room.code, { questionNumber, opponentId, option: plan.option, delay });
   ghostHandles.set(room.code, setTimeout(() => {
     ghostHandles.delete(room.code);
+    virtualPlans.delete(room.code);
     if (!isLive(room) || room.ffa.questionNumber !== questionNumber) return;
     const current = room.activeQuestion;
     if (!current || current.revealed || current.resolving) return;
@@ -492,12 +498,36 @@ function castAnswer(room, playerId, rawOption) {
   aq.votes[playerId] = { optionKey, timestamp: Date.now() };
   room.lastActivityAt = Date.now();
 
-  const waitingOn = Object.keys(room.ffa.players).filter((id) => {
-    if (aq.votes[id] || !room.players[id]?.isConnected) return false;
+  const unanswered = Object.keys(room.ffa.players).filter(
+    (id) => !aq.votes[id] && room.players[id]?.isConnected,
+  );
+  const peopleLeft = unanswered.some((id) => !isVirtual(room, id));
+  // Every person has answered and only the bot or ghost is still "thinking":
+  // nobody should sit out the clock for it. Its answer goes in now, stamped at
+  // the moment it had planned, so its points are exactly what they would have
+  // been — the round just closes without the dead wait.
+  if (!peopleLeft && aq.ghostPending && !isVirtual(room, playerId)) fastForwardVirtual(room);
+
+  const waitingOn = unanswered.filter((id) => {
+    if (aq.votes[id]) return false;
     // A ghost or bot is waited on only while its answer is still to come.
     return !isVirtual(room, id) || aq.ghostPending;
   });
   return { room, allAnswered: waitingOn.length === 0 };
+}
+
+/** Cast the pending virtual answer at once, timestamped at its planned moment. */
+function fastForwardVirtual(room) {
+  const aq = room.activeQuestion;
+  const plan = virtualPlans.get(room.code);
+  clearTimeout(ghostHandles.get(room.code));
+  ghostHandles.delete(room.code);
+  virtualPlans.delete(room.code);
+  aq.ghostPending = false;
+  if (!plan || plan.questionNumber !== room.ffa.questionNumber || aq.votes[plan.opponentId]) return;
+  const optionKey = String(plan.option).toUpperCase();
+  if (!OPTION_KEYS.includes(optionKey) || !room.ffa.players[plan.opponentId]) return;
+  aq.votes[plan.opponentId] = { optionKey, timestamp: aq.timerStart + plan.delay };
 }
 
 /** Close the question, score everyone, show the result, then move on. */
@@ -561,6 +591,7 @@ function resolveRound(room, io) {
   });
   clearTimeout(ghostHandles.get(room.code));
   ghostHandles.delete(room.code);
+  virtualPlans.delete(room.code);
 
   aq.revealed = true;
   aq.revealedAnswer = question.answer;
